@@ -9,7 +9,7 @@ use crate::{
     tds::{
         codec::{
             self, Encode, LoginMessage, Packet, PacketCodec, PacketHeader, PacketStatus,
-            PreloginMessage, TokenDone,
+            PacketType, PreloginMessage, TokenDone,
         },
         stream::TokenStream,
         Context, HEADER_BYTES,
@@ -71,6 +71,9 @@ where
     /// A strict proof must complete before this connection can be reused.
     /// This also controls token-body reads at message boundaries.
     strict_token_read: bool,
+    /// An invalid server header in any packet of the current response.
+    /// Ordinary reads record it so a later Attention cannot trust that response.
+    invalid_response_header: bool,
     /// Set for the duration of a multi-packet write. A message is only partly
     /// on the wire while this is `true`; if the writing future is dropped
     /// (a cancelled `query`/`execute`, a `select!` losing the race, a
@@ -180,6 +183,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             buf: BytesMut::new(),
             decoding_token: false,
             strict_token_read: false,
+            invalid_response_header: false,
             poisoned: false,
             command_desync: Arc::new(AtomicBool::new(false)),
         };
@@ -356,6 +360,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                 "the previous response has an interrupted token".into(),
             ));
         }
+        self.require_valid_response_header()
+    }
+
+    fn require_valid_response_header(&self) -> crate::Result<()> {
+        if self.invalid_response_header {
+            return Err(crate::Error::Protocol(
+                "invalid TDS server response header".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -422,6 +435,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
     ) -> crate::Result<()> {
         self.ensure_not_poisoned()?;
         self.flushed = false;
+        self.invalid_response_header = false;
         let packet_size = (self.context.packet_size() as usize) - HEADER_BYTES;
 
         // Frame the login into zeroizable packets off the shared `BytesMut`
@@ -462,6 +476,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         data: BytesMut,
     ) -> crate::Result<()> {
         self.flushed = false;
+        // An Attention interrupts the current request and keeps its read history.
+        if header.r#type() != PacketType::AttentionSignal {
+            self.invalid_response_header = false;
+        }
 
         let packet = Packet::new(header, data);
         self.transport.send(packet).await?;
@@ -957,6 +975,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     buf: BytesMut::new(),
                     decoding_token: false,
                     strict_token_read: false,
+                    invalid_response_header: false,
                     poisoned: false,
                     command_desync,
                 })
@@ -1005,6 +1024,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             buf: BytesMut::new(),
             decoding_token: false,
             strict_token_read: false,
+            invalid_response_header: false,
             poisoned,
             command_desync: Arc::new(AtomicBool::new(false)),
         }
@@ -1275,9 +1295,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for Connection<S> {
         match ready!(this.transport.try_poll_next_unpin(cx)) {
             Some(Ok(packet)) => {
                 this.flushed = packet.is_last();
-                Poll::Ready(Some(Ok(packet)))
+                this.invalid_response_header |= packet.header.r#type() != PacketType::TabularResult
+                    || !matches!(
+                        packet.header.status(),
+                        PacketStatus::NormalMessage | PacketStatus::EndOfMessage
+                    );
+                let packet = if this.strict_token_read {
+                    this.require_valid_response_header().map(|()| packet)
+                } else {
+                    Ok(packet)
+                };
+                Poll::Ready(Some(packet))
             }
-            Some(Err(e)) => Poll::Ready(Some(Err(e))),
+            Some(Err(error)) => {
+                // A codec protocol error may already have consumed bytes from a header.
+                this.invalid_response_header |= matches!(error, crate::Error::Protocol(_));
+                Poll::Ready(Some(Err(error)))
+            }
             None => Poll::Ready(None),
         }
     }

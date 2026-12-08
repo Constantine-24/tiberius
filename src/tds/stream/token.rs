@@ -617,9 +617,8 @@ where
 mod tests {
     use super::TokenStream;
     use crate::client::Connection;
-    use crate::tds::codec::{Encode, Packet, PacketHeader, PacketStatus};
+    use crate::tds::codec::{PacketStatus, PacketType};
     use crate::{Error, SqlReadBytes};
-    use bytes::BytesMut;
     use futures_util::{
         io::{AsyncRead, AsyncWrite},
         TryStreamExt,
@@ -759,17 +758,24 @@ mod tests {
         v
     }
 
-    // Wrap a token-stream payload in a single end-of-message TDS packet, framed
-    // exactly like `Packet::encode` (8-byte header with the big-endian total
-    // length patched into bytes [2..4]). This is what the mock stream serves.
-    fn packet_bytes(payload: &[u8]) -> Vec<u8> {
-        let mut header = PacketHeader::batch(1);
-        header.set_status(PacketStatus::EndOfMessage);
-        let packet = Packet::new(header, BytesMut::from(payload));
+    fn response_packet_bytes(status: PacketStatus, payload: &[u8]) -> Vec<u8> {
+        let [hi, lo] = u16::try_from(payload.len() + 8).unwrap().to_be_bytes();
+        let mut bytes = vec![
+            PacketType::TabularResult as u8,
+            status as u8,
+            hi,
+            lo,
+            0,
+            0,
+            1,
+            0,
+        ];
+        bytes.extend(payload);
+        bytes
+    }
 
-        let mut buf = BytesMut::new();
-        packet.encode(&mut buf).unwrap();
-        buf.to_vec()
+    fn packet_bytes(payload: &[u8]) -> Vec<u8> {
+        response_packet_bytes(PacketStatus::EndOfMessage, payload)
     }
 
     fn conn_over(payload: &[u8]) -> Connection<MockStream> {
@@ -920,13 +926,7 @@ mod tests {
     // Frame a token payload into a single *non-final* (NormalMessage) TDS
     // packet, so the connection expects at least one more packet afterwards.
     fn normal_packet_bytes(payload: &[u8]) -> Vec<u8> {
-        let mut header = PacketHeader::batch(1);
-        header.set_status(PacketStatus::NormalMessage);
-        let packet = Packet::new(header, BytesMut::from(payload));
-
-        let mut buf = BytesMut::new();
-        packet.encode(&mut buf).unwrap();
-        buf.to_vec()
+        response_packet_bytes(PacketStatus::NormalMessage, payload)
     }
 
     // Serves a fixed script of bytes once, then parks every subsequent read
@@ -1058,6 +1058,66 @@ mod tests {
 
         assert!(conn.cancel_request().await.is_err());
         assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn attention_rejects_a_client_batch_packet_with_ack_payload() {
+        let mut wire = packet_bytes(&done_token(0x20, 0, 0));
+        wire[0] = PacketType::SQLBatch as u8;
+        let mut conn = Connection::test_over(MockStream::new(wire), false);
+        assert!(conn.cancel_request().await.is_err());
+        assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn attention_rejects_a_client_reset_flag_in_the_ack_body_packet() {
+        let ack = done_token(0x20, 0, 0);
+        let (prefix, suffix) = ack.split_at(8);
+        let mut wire = normal_packet_bytes(prefix);
+        let mut tail = normal_packet_bytes(suffix);
+        tail[1] = PacketStatus::ResetConnection as u8;
+        wire.extend(tail);
+        wire.extend(packet_bytes(&[]));
+        let mut conn = Connection::test_over(MockStream::new(wire), false);
+        assert!(conn.cancel_request().await.is_err());
+        assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn attention_rejects_an_invalid_packet_already_consumed_by_the_user_decoder() {
+        let metadata = [0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 0];
+        let (prefix, suffix) = metadata.split_at(4);
+        let mut wire = normal_packet_bytes(prefix);
+        wire[0] = PacketType::SQLBatch as u8;
+        wire.extend(packet_bytes(suffix));
+        wire.extend(packet_bytes(&done_token(0x20, 0, 0)));
+        let mut conn = Connection::test_over(MockStream::new(wire), false);
+        {
+            // Ordinary reads retain their behavior. The newest header is valid,
+            // but some of the metadata was decoded from the bad packet.
+            let mut tokens = TokenStream::new(&mut conn).try_unfold();
+            assert!(matches!(
+                tokens.try_next().await.unwrap(),
+                Some(super::ReceivedToken::NewResultset(_)),
+            ));
+        }
+        assert!(conn.cancel_request().await.is_err());
+        assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn attention_validates_only_the_current_request_headers() {
+        use crate::tds::codec::{BatchRequest, PacketHeader};
+
+        let mut wire = packet_bytes(&done_token(0, 0, 0));
+        wire[0] = PacketType::SQLBatch as u8;
+        wire.extend(packet_bytes(&done_token(0x20, 0, 0)));
+        let mut conn = Connection::test_over(MockStream::new(wire), false);
+        assert!(TokenStream::new(&mut conn).flush_done().await.is_ok());
+
+        let request = BatchRequest::new("SELECT 1", [0; 8]);
+        conn.send(PacketHeader::batch(1), request).await.unwrap();
+        assert!(conn.cancel_request().await.unwrap().is_attention());
     }
 
     #[tokio::test]
