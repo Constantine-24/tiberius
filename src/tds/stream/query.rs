@@ -92,6 +92,7 @@ pub struct QueryStream<'a> {
     token_stream: Peekable<BoxStream<'a, crate::Result<ReceivedToken>>>,
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
+    has_done_error: bool,
 }
 
 impl<'a> Debug for QueryStream<'a> {
@@ -111,7 +112,30 @@ impl<'a> QueryStream<'a> {
             token_stream: token_stream.peekable(),
             columns: None,
             result_set_index: None,
+            has_done_error: false,
         }
+    }
+
+    /// Whether a consumed DONE, DONEPROC or DONEINPROC indicated a batch error.
+    /// Drain the stream to see all completion flags and any detailed server error.
+    pub fn has_done_error(&self) -> bool {
+        self.has_done_error
+    }
+
+    fn observe_completion(&mut self, token: &ReceivedToken) {
+        if let ReceivedToken::Done(done)
+        | ReceivedToken::DoneProc(done)
+        | ReceivedToken::DoneInProc(done) = token
+        {
+            self.has_done_error |= done.reports_error();
+        }
+    }
+
+    async fn skip_token(&mut self) -> crate::Result<()> {
+        if let Some(token) = self.token_stream.try_next().await? {
+            self.observe_completion(&token);
+        }
+        Ok(())
     }
 
     /// Moves the stream forward until having result metadata, stream end or an
@@ -127,7 +151,7 @@ impl<'a> QueryStream<'a> {
             match item {
                 Some(ReceivedToken::NewResultset(_)) => break,
                 Some(_) => {
-                    self.token_stream.try_next().await?;
+                    self.skip_token().await?;
                 }
                 None => break,
             }
@@ -205,7 +229,7 @@ impl<'a> QueryStream<'a> {
                         break;
                     }
                     _ => {
-                        self.token_stream.try_next().await?;
+                        self.skip_token().await?;
                         continue;
                     }
                 },
@@ -423,7 +447,10 @@ impl<'a> Stream for QueryStream<'a> {
 
                     Poll::Ready(Some(Ok(QueryItem::Row(row))))
                 }
-                _ => continue,
+                _ => {
+                    this.observe_completion(&token);
+                    continue;
+                }
             };
         }
     }

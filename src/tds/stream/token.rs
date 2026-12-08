@@ -237,6 +237,11 @@ where
                 | Some(ReceivedToken::DoneInProc(token))
                     if token.is_attention() =>
                 {
+                    if token.has_more() {
+                        return Err(Error::Protocol(
+                            "Attention acknowledgement indicates more results".into(),
+                        ));
+                    }
                     return Ok(token);
                 }
                 Some(_) => (),
@@ -1038,6 +1043,25 @@ mod tests {
         let mut conn = Connection::test_over(MockStream::new(wire), false);
         assert!(conn.cancel_request().await.unwrap().is_attention());
         assert!(conn.is_eof());
+    }
+
+    #[tokio::test]
+    async fn attention_rejects_an_ack_with_done_more() {
+        let mut conn = conn_over(&done_token(0x20 | 0x01, 0, 0));
+        assert!(conn.cancel_request().await.is_err());
+        assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn query_columns_preserves_done_errors_for_observers() {
+        use crate::QueryStream;
+        for (status, expected) in [(0x02, true), (0x100, true), (0x10, false)] {
+            let mut conn = conn_over(&done_token(status, 0, 0));
+            let mut stream = QueryStream::new(TokenStream::new(&mut conn).try_unfold());
+            assert!(stream.columns().await.unwrap().is_none());
+            assert!(stream.try_next().await.unwrap().is_none());
+            assert_eq!(stream.has_done_error(), expected);
+        }
     }
 
     #[tokio::test]

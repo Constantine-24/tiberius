@@ -376,8 +376,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.strict_token_read = false;
     }
 
-    /// Reads a token type at a packet boundary without crossing EOM unless
-    /// this is an Attention drain still looking for its acknowledgement.
+    /// Reads the next buffered token type. Once the buffer is empty, only an
+    /// Attention drain still awaiting its acknowledgement may cross EOM.
     pub(crate) async fn read_strict_token_type(
         &mut self,
         stop_at_end_of_message: bool,

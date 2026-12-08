@@ -71,6 +71,15 @@ impl TokenDone {
         self.status.contains(DoneStatus::Attention)
     }
 
+    pub(crate) fn has_more(&self) -> bool {
+        self.status.contains(DoneStatus::More)
+    }
+
+    pub(crate) fn reports_error(&self) -> bool {
+        self.status
+            .intersects(DoneStatus::Error | DoneStatus::SrvError)
+    }
+
     pub(crate) fn is_successful_terminal(&self) -> bool {
         // Bit 0x0004 is DONE_INXACT on the wire and named Inexact here.
         let allowed = DoneStatus::Count | DoneStatus::Inexact;
