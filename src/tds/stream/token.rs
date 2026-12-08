@@ -2,9 +2,10 @@ use crate::tds::codec::TokenSspi;
 use crate::{
     client::Connection,
     tds::codec::{
-        TokenAltMetaData, TokenAltRow, TokenColInfo, TokenColMetaData, TokenDone, TokenEnvChange,
-        TokenError, TokenFeatureExtAck, TokenFedAuthInfo, TokenInfo, TokenLoginAck, TokenOrder,
-        TokenReturnValue, TokenRow, TokenSessionState, TokenTabName,
+        ColumnData, FixedLenType, TokenAltMetaData, TokenAltRow, TokenColInfo, TokenColMetaData,
+        TokenDone, TokenEnvChange, TokenError, TokenFeatureExtAck, TokenFedAuthInfo, TokenInfo,
+        TokenLoginAck, TokenOrder, TokenReturnValue, TokenRow, TokenSessionState, TokenTabName,
+        TypeInfo, VarLenType,
     },
     Error, SqlReadBytes, TokenType,
 };
@@ -171,6 +172,13 @@ pub enum ReceivedToken {
     Error(TokenError),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadMode {
+    Response,
+    Attention,
+    TransactionState,
+}
+
 pub(crate) struct TokenStream<'a, S: AsyncRead + AsyncWrite + Unpin + Send> {
     conn: &'a mut Connection<S>,
     last_error: Option<Error>,
@@ -219,7 +227,8 @@ where
     /// received, per MS-TDS section 2.2.1.6. Returns that DONE token so the
     /// connection is left clean and ready for reuse.
     pub(crate) async fn flush_done_attention(self) -> crate::Result<TokenDone> {
-        let mut stream = self.try_unfold();
+        // The acknowledgement can arrive in a later message than the cancelled response.
+        let mut stream = self.unfold(ReadMode::Attention);
 
         loop {
             match stream.try_next().await? {
@@ -238,6 +247,61 @@ where
                 }
             }
         }
+    }
+
+    pub(crate) async fn read_transaction_state(self) -> crate::Result<i32> {
+        enum Expect {
+            Metadata,
+            Row,
+            Done(i32),
+        }
+
+        let invalid = || Error::Protocol("invalid transaction state response".into());
+        let mut stream = self.unfold(ReadMode::TransactionState);
+        let mut expect = Expect::Metadata;
+
+        while let Some(token) = stream.try_next().await? {
+            expect = match (expect, token) {
+                (
+                    expect,
+                    ReceivedToken::Info(_)
+                    | ReceivedToken::EnvChange(_)
+                    | ReceivedToken::SessionState(_),
+                ) => expect,
+                (Expect::Metadata, ReceivedToken::NewResultset(meta)) => {
+                    let [column] = meta.columns.as_slice() else {
+                        return Err(invalid());
+                    };
+                    match &column.base.ty {
+                        TypeInfo::FixedLen(FixedLenType::Int4) => Expect::Row,
+                        TypeInfo::VarLenSized(info)
+                            if info.r#type() == VarLenType::Intn && info.len() == 4 =>
+                        {
+                            Expect::Row
+                        }
+                        _ => return Err(invalid()),
+                    }
+                }
+                (Expect::Row, ReceivedToken::Row(row)) => match row.get(0) {
+                    Some(ColumnData::I32(Some(value @ -1..=1))) if row.len() == 1 => {
+                        Expect::Done(*value)
+                    }
+                    _ => return Err(invalid()),
+                },
+                (Expect::Done(value), ReceivedToken::Done(done))
+                    if done.is_successful_terminal() =>
+                {
+                    if stream.try_next().await?.is_none() {
+                        return Ok(value);
+                    }
+                    return Err(invalid());
+                }
+                (_, ReceivedToken::Error(error)) => return Err(Error::Server(error)),
+                _ => return Err(invalid()),
+            };
+        }
+
+        Err(invalid())
     }
 
     #[cfg(any(windows, feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
@@ -456,6 +520,10 @@ where
     }
 
     pub fn try_unfold(self) -> BoxStream<'a, crate::Result<ReceivedToken>> {
+        self.unfold(ReadMode::Response)
+    }
+
+    fn unfold(self, mode: ReadMode) -> BoxStream<'a, crate::Result<ReceivedToken>> {
         // Read the per-response command timeout before `self` is moved into the
         // unfold closure. Every command result-read path funnels through here
         // (query/execute/simple_query result streams, the bulk-insert server
@@ -467,16 +535,25 @@ where
         // otherwise unreachable from `RoundTripTimeout`).
         let poison = self.conn.command_desync_flag();
 
-        let stream = futures_util::stream::try_unfold(self, |mut this| async move {
-            if this.conn.is_eof() {
-                match this.last_error {
-                    None => return Ok(None),
-                    Some(error) => return Err(error),
+        let stream = futures_util::stream::try_unfold(self, move |mut this| async move {
+            let ty_byte = match mode {
+                ReadMode::Response if this.conn.is_eof() => None,
+                ReadMode::Response => Some(this.conn.read_u8().await?),
+                _ => {
+                    this.conn
+                        .read_strict_token_type(mode != ReadMode::Attention)
+                        .await?
                 }
-            }
+            };
 
-            let ty_byte = this.conn.read_u8().await?;
+            let Some(ty_byte) = ty_byte else {
+                return match this.last_error {
+                    None => Ok(None),
+                    Some(error) => Err(error),
+                };
+            };
 
+            this.conn.begin_token();
             let ty = TokenType::try_from(ty_byte)
                 .map_err(|_| Error::Protocol(format!("invalid token type {:x}", ty_byte).into()))?;
 
@@ -509,6 +586,22 @@ where
                 // are already rejected by the `TokenType::try_from` above.
             };
 
+            this.conn.finish_token();
+
+            if mode == ReadMode::Attention
+                && matches!(
+                    &token,
+                    ReceivedToken::Done(done)
+                    | ReceivedToken::DoneProc(done)
+                    | ReceivedToken::DoneInProc(done) if done.is_attention()
+                )
+                && this.conn.read_strict_token_type(true).await?.is_some()
+            {
+                return Err(Error::Protocol(
+                    "another token followed the Attention acknowledgement".into(),
+                ));
+            }
+
             Ok(Some((token, this)))
         });
 
@@ -527,7 +620,10 @@ mod tests {
     use crate::tds::codec::{Encode, Packet, PacketHeader, PacketStatus};
     use crate::{Error, SqlReadBytes};
     use bytes::BytesMut;
-    use futures_util::io::{AsyncRead, AsyncWrite};
+    use futures_util::{
+        io::{AsyncRead, AsyncWrite},
+        TryStreamExt,
+    };
     use std::io;
     use std::pin::Pin;
     use std::task::{Context as TaskContext, Poll};
@@ -876,6 +972,99 @@ mod tests {
         fn poll_close(self: Pin<&mut Self>, _: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    #[tokio::test]
+    async fn attention_rejects_reuse_after_an_interrupted_row() {
+        // COLMETADATA for one unnamed INTN(4).
+        let mut payload = vec![0x81, 1, 0, 0, 0, 0, 0, 1, 0, 0x26, 4, 0];
+        payload.extend([0xd1, 4, 1]); // ROW and its INTN width, but only one value byte.
+        let mut conn = Connection::test_over(
+            AnswerThenSilent {
+                data: normal_packet_bytes(&payload),
+                pos: 0,
+            },
+            false,
+        );
+        {
+            let mut tokens = TokenStream::new(&mut conn).try_unfold();
+            assert!(matches!(
+                tokens.try_next().await.unwrap(),
+                Some(super::ReceivedToken::NewResultset(_)),
+            ));
+            assert!(futures_util::poll!(tokens.try_next()).is_pending());
+        }
+
+        let Poll::Ready(Err(err)) = futures_util::poll!(Box::pin(conn.cancel_request())) else {
+            panic!("cancellation tried to decode an interrupted row");
+        };
+        assert!(err.to_string().contains("interrupted token"), "{err}");
+        assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn attention_can_start_if_the_prior_read_consumed_no_token_byte() {
+        let mut conn = Connection::test_over(
+            AnswerThenSilent {
+                data: Vec::new(),
+                pos: 0,
+            },
+            false,
+        );
+        {
+            let mut tokens = TokenStream::new(&mut conn).try_unfold();
+            assert!(futures_util::poll!(tokens.try_next()).is_pending());
+        }
+
+        assert!(futures_util::poll!(Box::pin(conn.cancel_request())).is_pending());
+        assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn attention_crosses_messages_while_an_ordinary_stream_stops() {
+        let response = done_token(0x02, 0, 0);
+        let ack = done_token(0x20, 0, 0);
+        let mut wire = packet_bytes(&response);
+        wire.extend(packet_bytes(&ack));
+
+        let mut conn = Connection::test_over(MockStream::new(wire.clone()), false);
+        let mut tokens = TokenStream::new(&mut conn).try_unfold();
+        assert!(matches!(
+            tokens.try_next().await.unwrap(),
+            Some(super::ReceivedToken::Done(done)) if !done.is_attention()
+        ));
+        assert!(tokens.try_next().await.unwrap().is_none());
+
+        let mut conn = Connection::test_over(MockStream::new(wire), false);
+        assert!(conn.cancel_request().await.unwrap().is_attention());
+        assert!(conn.is_eof());
+    }
+
+    #[tokio::test]
+    async fn attention_preserves_the_eom_of_a_buffered_packet() {
+        let ack = done_token(0x20, 0, 0);
+        let (prefix, suffix) = ack.split_at(8);
+        let metadata = [0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 0];
+        let mut wire = packet_bytes(&[metadata.as_slice(), prefix].concat());
+        wire.extend(packet_bytes(suffix));
+        let mut conn = Connection::test_over(MockStream::new(wire), false);
+        {
+            let mut tokens = TokenStream::new(&mut conn).try_unfold();
+            assert!(matches!(
+                tokens.try_next().await.unwrap(),
+                Some(super::ReceivedToken::NewResultset(_)),
+            ));
+        }
+
+        assert!(conn.cancel_request().await.is_err());
+        assert!(conn.ensure_not_poisoned().is_err());
+    }
+
+    #[tokio::test]
+    async fn attention_failure_leaves_the_connection_unusable() {
+        let mut conn = conn_over(&done_token(0, 0, 0));
+        assert!(conn.cancel_request().await.is_err());
+        assert!(conn.ensure_not_poisoned().is_err());
     }
 
     fn is_timed_out(err: &Error) -> bool {

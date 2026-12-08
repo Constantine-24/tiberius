@@ -17,7 +17,7 @@ use crate::{
     EncryptionLevel, SqlReadBytes,
 };
 use asynchronous_codec::Framed;
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 #[cfg(any(windows, feature = "integrated-auth-gssapi", feature = "sspi-rs"))]
 use codec::TokenSspi;
 use futures_util::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -66,6 +66,11 @@ where
     flushed: bool,
     context: Context,
     buf: BytesMut,
+    /// Set from the first byte of a token until its body has decoded.
+    decoding_token: bool,
+    /// A strict proof must complete before this connection can be reused.
+    /// This also controls token-body reads at message boundaries.
+    strict_token_read: bool,
     /// Set for the duration of a multi-packet write. A message is only partly
     /// on the wire while this is `true`; if the writing future is dropped
     /// (a cancelled `query`/`execute`, a `select!` losing the race, a
@@ -173,6 +178,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             context,
             flushed: false,
             buf: BytesMut::new(),
+            decoding_token: false,
+            strict_token_read: false,
             poisoned: false,
             command_desync: Arc::new(AtomicBool::new(false)),
         };
@@ -311,10 +318,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(())
     }
 
-    /// Returns an error if a previous multi-packet write on this connection was
-    /// interrupted (e.g. the query/execute future was cancelled), which would
-    /// have left a partial message on the wire. The connection cannot be safely
-    /// reused in that state and should be dropped.
+    /// Rejects reuse after an interrupted write, command timeout or incomplete
+    /// strict read that leaves the connection out of sync with the server.
     pub(crate) fn ensure_not_poisoned(&self) -> crate::Result<()> {
         if self.poisoned {
             return Err(crate::Error::Protocol(
@@ -328,7 +333,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     .into(),
             ));
         }
+        if self.strict_token_read {
+            return Err(crate::Error::Protocol(
+                "connection was left out of sync by an incomplete strict response".into(),
+            ));
+        }
         Ok(())
+    }
+
+    pub(crate) fn begin_token(&mut self) {
+        self.decoding_token = true;
+    }
+
+    pub(crate) fn finish_token(&mut self) {
+        self.decoding_token = false;
+    }
+
+    pub(crate) fn begin_strict_token_read(&mut self) -> crate::Result<()> {
+        self.strict_token_read = true;
+        if self.decoding_token {
+            return Err(crate::Error::Protocol(
+                "the previous response has an interrupted token".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_strict_token_read(&mut self) {
+        self.strict_token_read = false;
+    }
+
+    /// Reads a token type at a packet boundary without crossing EOM unless
+    /// this is an Attention drain still looking for its acknowledgement.
+    pub(crate) async fn read_strict_token_type(
+        &mut self,
+        stop_at_end_of_message: bool,
+    ) -> crate::Result<Option<u8>> {
+        while self.buf.is_empty() {
+            if stop_at_end_of_message && self.flushed {
+                return Ok(None);
+            }
+            let packet = self.try_next().await?.ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "No more packets in the wire")
+            })?;
+            let (_, payload) = packet.into_parts();
+            self.buf.extend(payload);
+        }
+        Ok(Some(self.buf.get_u8()))
     }
 
     /// A handle to the command-timeout desync flag, shared with the token stream
@@ -452,12 +503,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // the connection must not be silently reused. A clean flush clears it.
         self.poisoned = true;
 
-        // Attention has an empty payload; send just the 8-byte header.
+        // Attention has an empty payload. Keep the read boundary of the
+        // cancelled response so a buffered token cannot borrow bytes from
+        // the next message after the write resets the flag.
+        let prior_eom = self.flushed;
         self.write_to_wire(header, BytesMut::new()).await?;
         self.flush_sink().await?;
+        self.flushed = prior_eom;
         self.poisoned = false;
 
-        TokenStream::new(self).flush_done_attention().await
+        self.begin_strict_token_read()?;
+        let done = TokenStream::new(self).flush_done_attention().await?;
+        self.finish_strict_token_read();
+        Ok(done)
     }
 
     /// Cleans the packet stream from previous use. It is important to use the
@@ -481,6 +539,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.buf.truncate(0);
 
         if self.flushed {
+            self.finish_token();
             return Ok(());
         }
 
@@ -507,6 +566,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             }
         }
 
+        self.finish_token();
         Ok(())
     }
 
@@ -895,6 +955,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     context,
                     flushed: false,
                     buf: BytesMut::new(),
+                    decoding_token: false,
+                    strict_token_read: false,
                     poisoned: false,
                     command_desync,
                 })
@@ -941,6 +1003,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             flushed: false,
             context: Context::new(),
             buf: BytesMut::new(),
+            decoding_token: false,
+            strict_token_read: false,
             poisoned,
             command_desync: Arc::new(AtomicBool::new(false)),
         }
@@ -1225,35 +1289,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> futures_util::io::AsyncRead for C
         cx: &mut task::Context<'_>,
         buf: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        let mut this = self.get_mut();
+        let this = self.get_mut();
         let size = buf.len();
 
-        if this.buf.len() < size {
-            while let Some(item) = ready!(Pin::new(&mut this).try_poll_next(cx)) {
-                match item {
-                    Ok(packet) => {
-                        let (_, payload) = packet.into_parts();
-                        this.buf.extend(payload);
-
-                        if this.buf.len() >= size {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        return Poll::Ready(Err(io::Error::new(
-                            io::ErrorKind::BrokenPipe,
-                            e.to_string(),
-                        )))
-                    }
-                }
+        while this.buf.len() < size {
+            // A token can span packets, but a strict read must never complete
+            // a partial token with payload from the next message.
+            if this.strict_token_read && this.decoding_token && this.flushed {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "TDS token crosses the end of its message",
+                )));
             }
 
-            // Got EOF before having all the data.
-            if this.buf.len() < size {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "No more packets in the wire",
-                )));
+            match ready!(Pin::new(&mut *this).try_poll_next(cx)) {
+                Some(Ok(packet)) => {
+                    let (_, payload) = packet.into_parts();
+                    this.buf.extend(payload);
+                }
+                Some(Err(e)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        e.to_string(),
+                    )))
+                }
+                None => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "No more packets in the wire",
+                    )))
+                }
             }
         }
 

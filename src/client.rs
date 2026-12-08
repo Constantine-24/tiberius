@@ -279,12 +279,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
     where
         'a: 'b,
     {
-        self.connection.flush_stream().await?;
-
-        let req = BatchRequest::new(query, self.connection.context().transaction_descriptor());
-
-        let id = self.connection.context_mut().next_packet_id();
-        self.connection.send(PacketHeader::batch(id), req).await?;
+        self.send_simple_query(query).await?;
 
         let ts = TokenStream::new(&mut self.connection);
 
@@ -292,6 +287,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         result.forward_to_metadata().await?;
 
         Ok(result)
+    }
+
+    async fn send_simple_query<'q>(&mut self, query: impl Into<Cow<'q, str>>) -> crate::Result<()> {
+        self.connection.flush_stream().await?;
+        let req = BatchRequest::new(query, self.connection.context().transaction_descriptor());
+        let id = self.connection.context_mut().next_packet_id();
+        self.connection.send(PacketHeader::batch(id), req).await
+    }
+
+    /// Sends the fixed transaction-state query and verifies its entire response.
+    ///
+    /// The return value is -1 for an uncommittable transaction, 0 when there
+    /// is no active transaction, or 1 for a committable transaction. If the
+    /// proof fails or is interrupted, the connection must be dropped.
+    pub async fn probe_transaction_state(&mut self) -> crate::Result<i32> {
+        self.send_simple_query("SELECT CAST(XACT_STATE() AS int)")
+            .await?;
+        self.connection.begin_strict_token_read()?;
+        let state = TokenStream::new(&mut self.connection)
+            .read_transaction_state()
+            .await?;
+        self.connection.finish_strict_token_read();
+        Ok(state)
     }
 
     /// Execute a `BULK INSERT` statement, efficiently storing a large number of

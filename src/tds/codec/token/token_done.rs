@@ -71,6 +71,12 @@ impl TokenDone {
         self.status.contains(DoneStatus::Attention)
     }
 
+    pub(crate) fn is_successful_terminal(&self) -> bool {
+        // Bit 0x0004 is DONE_INXACT on the wire and named Inexact here.
+        let allowed = DoneStatus::Count | DoneStatus::Inexact;
+        (self.status & !allowed).is_empty()
+    }
+
     pub(crate) fn rows(&self) -> u64 {
         // The row count is only meaningful when the DONE_COUNT status bit is
         // set (MS-TDS §2.2.7.6); otherwise the field is not a valid count.
