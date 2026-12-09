@@ -101,6 +101,7 @@ pub struct QueryStream<'a> {
     framing_invalid: Arc<AtomicBool>,
     request: QueryRequest,
     exhausted: bool,
+    has_open_row_metadata: bool,
     completion: Completion,
 }
 
@@ -160,6 +161,7 @@ impl<'a> QueryStream<'a> {
             framing_invalid,
             request,
             exhausted: false,
+            has_open_row_metadata: false,
             completion: Completion::default(),
         }
     }
@@ -171,7 +173,8 @@ impl<'a> QueryStream<'a> {
     }
 
     /// Whether a stream polled to its end had well-framed, clean terminal
-    /// completion. A terminal DONE or DONEPROC is required.
+    /// completion. A terminal DONE or DONEPROC is required. Rows must have
+    /// current result metadata, and result data must be visible as [`QueryItem`]s.
     pub fn has_clean_terminal_completion(&self) -> bool {
         self.exhausted
             && !self.framing_invalid.load(Ordering::Relaxed)
@@ -203,15 +206,33 @@ impl<'a> QueryStream<'a> {
     }
 
     fn observe_completion(&mut self, token: &ReceivedToken) {
-        use ReceivedToken::{Done, DoneInProc, DoneProc, Error};
+        use ReceivedToken::{
+            AltRow, Done, DoneInProc, DoneProc, Error, NewAltResultset, NewResultset, Row,
+        };
 
-        if matches!(self.completion, Completion::Terminal { .. }) || matches!(token, Error(_)) {
+        if matches!(self.completion, Completion::Terminal { .. }) {
             self.completion = Completion::Invalid;
         }
         let done = match token {
+            NewResultset(meta) => {
+                self.has_open_row_metadata = !meta.columns.is_empty();
+                return;
+            }
+            Row(_) if !self.has_open_row_metadata => {
+                // The decoder can reuse cached columns. Proof requires this
+                // row to belong to a result described in the current response.
+                self.completion = Completion::Invalid;
+                return;
+            }
+            NewAltResultset(_) | AltRow(_) | Error(_) => {
+                // Alternate results are decoded but never exposed as QueryItems.
+                self.completion = Completion::Invalid;
+                return;
+            }
             Done(done) | DoneInProc(done) | DoneProc(done) => done,
             _ => return,
         };
+        self.has_open_row_metadata = false;
         let reports_error = done.reports_error();
         self.has_done_error |= reports_error;
         if matches!(self.completion, Completion::Invalid) {

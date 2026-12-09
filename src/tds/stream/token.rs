@@ -1194,6 +1194,160 @@ mod tests {
         assert!(result.has_clean_idle_sql_batch_completion());
     }
 
+    async fn client_after_int_result(next: &[u8]) -> crate::Client<MockStream> {
+        let row = [0xD1, 11, 0, 0, 0];
+        let done = done_token(0x10, 0, 1);
+        let mut wire = packet_bytes(&[QUERY_METADATA, &row, &done].concat());
+        wire.extend(packet_bytes(next));
+        let mut client = query_client(wire);
+        let rows = client
+            .simple_query("seed metadata")
+            .await
+            .unwrap()
+            .into_first_result()
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<i32, _>(0), Some(11));
+        client
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_orphan_row_in_a_later_response() {
+        let row = [0xD1, 17, 0, 0, 0];
+        let done = done_token(0x10, 0, 1);
+        let mut client = client_after_int_result(&[row.as_slice(), &done].concat()).await;
+        let mut result = client.simple_query("rowless response").await.unwrap();
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(!result.has_clean_terminal_completion());
+        assert!(!result.has_clean_idle_sql_batch_completion());
+        assert_eq!(result.lone_top_level_affected_count(), None);
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_orphan_nbcrow_before_current_metadata() {
+        let orphan = [0xD2, 0, 17, 0, 0, 0];
+        let row = [0xD1, 42, 0, 0, 0];
+        let done = done_token(0x10, 0, 1);
+        let mut client =
+            client_after_int_result(&[orphan.as_slice(), QUERY_METADATA, &row, &done].concat())
+                .await;
+        let mut result = client.simple_query("visible result").await.unwrap();
+        assert_eq!(result.columns().await.unwrap().unwrap().len(), 1);
+        assert!(result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_metadata()
+            .is_some());
+        let row = result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_row()
+            .unwrap();
+        assert_eq!(row.get::<i32, _>(0), Some(42));
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(!result.has_clean_terminal_completion());
+        assert!(!result.has_clean_idle_sql_batch_completion());
+        assert_eq!(result.lone_top_level_affected_count(), None);
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_orphan_row_after_result_completion() {
+        let row = [0xD1, 42, 0, 0, 0];
+        let orphan = [0xD1, 17, 0, 0, 0];
+        let more = done_token(0x11, 0, 1);
+        let done = done_token(0x10, 0, 1);
+        let mut client = query_client(packet_bytes(
+            &[QUERY_METADATA, &row, &more, &orphan, &done].concat(),
+        ));
+        let mut result = client.simple_query("visible results").await.unwrap();
+        assert!(result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_metadata()
+            .is_some());
+        for value in [42, 17] {
+            let row = result
+                .try_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_row()
+                .unwrap();
+            assert_eq!(row.get::<i32, _>(0), Some(value));
+        }
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(!result.has_clean_terminal_completion());
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_row_after_no_metadata_marker() {
+        let no_metadata_and_row = [0x81, 0xFF, 0xFF, 0xD1];
+        let done = done_token(0x10, 0, 1);
+        let mut client = query_client(packet_bytes(
+            &[no_metadata_and_row.as_slice(), &done].concat(),
+        ));
+        let mut result = client.simple_query("empty columns").await.unwrap();
+        let metadata = result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_metadata()
+            .unwrap();
+        assert!(metadata.columns().is_empty());
+        let row = result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_row()
+            .unwrap();
+        assert_eq!(row.len(), 0);
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(!result.has_clean_terminal_completion());
+    }
+
+    // ALTMETADATA for one INT aggregate with the compute id 7.
+    const QUERY_ALT_METADATA: &[u8] = &[0x88, 1, 0, 7, 0, 0, 0x4F, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 0];
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_unreported_alternate_metadata() {
+        let done = done_token(0x10, 0, 1);
+        let mut client = query_client(packet_bytes(&[QUERY_ALT_METADATA, &done].concat()));
+        let mut result = client.simple_query("hidden result").await.unwrap();
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(!result.has_clean_terminal_completion());
+        assert_eq!(result.lone_top_level_affected_count(), None);
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_unreported_alternate_row() {
+        let row = [0xD3, 7, 0, 42, 0, 0, 0];
+        let done = done_token(0x10, 0, 1);
+        let mut wire = packet_bytes(&[QUERY_ALT_METADATA, &done].concat());
+        wire.extend(packet_bytes(&[row.as_slice(), &done].concat()));
+        let mut client = query_client(wire);
+        assert!(client
+            .simple_query("seed alternate metadata")
+            .await
+            .unwrap()
+            .into_results()
+            .await
+            .unwrap()
+            .is_empty());
+        let mut result = client.simple_query("hidden row").await.unwrap();
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(!result.has_clean_terminal_completion());
+        assert_eq!(result.lone_top_level_affected_count(), None);
+    }
+
     #[tokio::test]
     async fn query_completion_wire_rejects_truncation_and_server_error() {
         let done = done_token(0x10, 0, 7);
