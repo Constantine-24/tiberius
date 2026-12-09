@@ -100,12 +100,21 @@ pub struct QueryStream<'a> {
     request: QueryRequest,
     exhausted: bool,
     has_open_row_metadata: bool,
+    sql_batch_result_gap: SqlBatchResultGap,
     completion: Completion,
 }
 
 pub(crate) enum QueryRequest {
     SqlBatch,
     Rpc,
+}
+
+#[derive(Default)]
+enum SqlBatchResultGap {
+    #[default]
+    Closed,
+    AwaitingReturnStatus,
+    ProcedureReturned,
 }
 
 #[derive(Default)]
@@ -160,6 +169,7 @@ impl<'a> QueryStream<'a> {
             request,
             exhausted: false,
             has_open_row_metadata: false,
+            sql_batch_result_gap: SqlBatchResultGap::default(),
             completion: Completion::default(),
         }
     }
@@ -215,30 +225,44 @@ impl<'a> QueryStream<'a> {
 
     fn observe_completion(&mut self, token: &ReceivedToken) {
         use ReceivedToken::*;
+        use SqlBatchResultGap::{AwaitingReturnStatus, Closed, ProcedureReturned};
 
         if matches!(self.completion, Completion::Terminal { .. }) {
             self.completion = Completion::Invalid;
         }
         let done = match token {
             NewResultset(meta) => {
-                // A top-level SQL batch needs a completion before the next
-                // result. RPCs can omit DONEINPROC with SET NOCOUNT ON.
-                if self.has_open_row_metadata && matches!(self.request, QueryRequest::SqlBatch) {
-                    self.completion = Completion::Invalid;
+                // A procedure can omit DONEINPROC with SET NOCOUNT ON. A
+                // gap in a SQL batch needs RETURNSTATUS and DONEPROC to close.
+                if matches!(self.sql_batch_result_gap, ProcedureReturned)
+                    || (self.has_open_row_metadata
+                        && matches!(self.request, QueryRequest::SqlBatch))
+                {
+                    self.sql_batch_result_gap = AwaitingReturnStatus;
                 }
                 self.has_open_row_metadata = !meta.columns.is_empty();
                 return;
             }
             ReturnStatus(_) | ReturnValue(_) => {
+                if matches!(token, ReturnStatus(_))
+                    && matches!(self.sql_batch_result_gap, AwaitingReturnStatus)
+                {
+                    self.sql_batch_result_gap = ProcedureReturned;
+                }
                 if matches!(self.completion, Completion::Awaiting) {
                     self.completion = Completion::Unattributable;
                 }
                 return;
             }
-            Row(_) if !self.has_open_row_metadata => {
+            Row(_) => {
+                if matches!(self.sql_batch_result_gap, ProcedureReturned) {
+                    self.sql_batch_result_gap = AwaitingReturnStatus;
+                }
                 // The decoder can reuse cached columns. Proof requires this
                 // row to belong to a result described in the current response.
-                self.completion = Completion::Invalid;
+                if !self.has_open_row_metadata {
+                    self.completion = Completion::Invalid;
+                }
                 return;
             }
             // Hidden alternate results, errors and login tokens invalidate proof.
@@ -263,19 +287,27 @@ impl<'a> QueryStream<'a> {
         self.has_open_row_metadata = false;
         let reports_error = done.reports_error();
         self.has_done_error |= reports_error;
-        if matches!(self.completion, Completion::Invalid) {
+        // QueryStream requests contain either a SQL batch or a single RPC.
+        if matches!(self.completion, Completion::Invalid)
+            || reports_error
+            || done.is_attention()
+            || done.has_reserved_status()
+            || done.is_rpc_in_batch()
+        {
+            self.completion = Completion::Invalid;
             return;
         }
 
-        let misplaced_rpc_in_batch = done.is_rpc_in_batch()
-            && !(matches!(self.request, QueryRequest::Rpc) && matches!(token, DoneProc(_)));
-        self.completion = if reports_error
-            || done.is_attention()
-            || done.has_reserved_status()
-            || misplaced_rpc_in_batch
-        {
-            Completion::Invalid
-        } else if done.has_more() {
+        match (std::mem::take(&mut self.sql_batch_result_gap), token) {
+            (Closed, _) | (ProcedureReturned, DoneProc(_)) => (),
+            (_, DoneInProc(_)) => self.sql_batch_result_gap = AwaitingReturnStatus,
+            _ => {
+                self.completion = Completion::Invalid;
+                return;
+            }
+        }
+
+        self.completion = if done.has_more() {
             Completion::Unattributable
         } else if done.is_successful_terminal() && !matches!(token, DoneInProc(_)) {
             let top_level_batch =

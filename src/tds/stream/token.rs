@@ -1346,10 +1346,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn query_completion_panel_accepts_evidenced_nocount_exec() {
+        let first = [0xD1, 42, 0, 0, 0];
+        let second = [0xD1, 43, 0, 0, 0];
+        let done = done_token(0x10, 0, 7);
+        let mut in_proc = done_token(0x11, 0, 1);
+        in_proc[0] = 0xFF;
+        for (in_proc, doneproc_status) in [(&[][..], 0), (&[][..], 1), (in_proc.as_slice(), 1)] {
+            let mut procedure = done_token(doneproc_status, 0, 0);
+            procedure[0] = 0xFE;
+            let final_done = if doneproc_status == 0 { &[][..] } else { &done };
+            let mut client = query_client(packet_bytes(
+                &[
+                    QUERY_METADATA,
+                    &first,
+                    QUERY_METADATA,
+                    &second,
+                    in_proc,
+                    RETURN_STATUS,
+                    &procedure,
+                    final_done,
+                ]
+                .concat(),
+            ));
+            let mut result = client.simple_query("EXEC dbo.example").await.unwrap();
+            assert_int_result(&mut result, 0, 42).await;
+            assert_int_result(&mut result, 1, 43).await;
+            assert!(result.try_next().await.unwrap().is_none());
+            assert!(
+                result.has_clean_terminal_completion(),
+                "DONEPROC status {doneproc_status:#x}"
+            );
+            assert_eq!(
+                result.has_clean_idle_sql_batch_completion(),
+                doneproc_status == 1
+            );
+            assert_eq!(result.lone_top_level_affected_count(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_rejects_an_unevidenced_result_gap() {
+        let first = [0xD1, 42, 0, 0, 0];
+        let second = [0xD1, 43, 0, 0, 0];
+        let done = done_token(0x10, 0, 7);
+        let mut procedure = done_token(0x01, 0, 0);
+        procedure[0] = 0xFE;
+        let mut failed_procedure = done_token(0x03, 0, 0);
+        failed_procedure[0] = 0xFE;
+        let empty = &[][..];
+        for (description, prefix, before_last_row, returned, closing_completion) in [
+            (
+                "return status followed by plain DONE",
+                empty,
+                empty,
+                RETURN_STATUS,
+                empty,
+            ),
+            (
+                "RETURNVALUE alone",
+                empty,
+                empty,
+                RETURN_VALUE,
+                procedure.as_slice(),
+            ),
+            (
+                "prefetched stale return status",
+                RETURN_STATUS,
+                empty,
+                empty,
+                &procedure,
+            ),
+            (
+                "return status followed by another row",
+                empty,
+                RETURN_STATUS,
+                empty,
+                &procedure,
+            ),
+            (
+                "failed DONEPROC",
+                empty,
+                empty,
+                RETURN_STATUS,
+                &failed_procedure,
+            ),
+        ] {
+            let mut client = query_client(packet_bytes(
+                &[
+                    prefix,
+                    QUERY_METADATA,
+                    &first,
+                    QUERY_METADATA,
+                    before_last_row,
+                    &second,
+                    returned,
+                    closing_completion,
+                    &done,
+                ]
+                .concat(),
+            ));
+            let mut result = client.simple_query("EXEC dbo.example").await.unwrap();
+            assert_int_result(&mut result, 0, 42).await;
+            assert_int_result(&mut result, 1, 43).await;
+            assert!(result.try_next().await.unwrap().is_none());
+            assert!(!result.has_clean_terminal_completion(), "{description}");
+            assert!(
+                !result.has_clean_idle_sql_batch_completion(),
+                "{description}"
+            );
+            assert_eq!(
+                result.lone_top_level_affected_count(),
+                None,
+                "{description}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn query_completion_panel_checks_rpc_in_batch_before_more() {
         let row = [0xD1, 42, 0, 0, 0];
         for (rpc, kind, status, clean) in [
-            (true, 0xFE, 0x81, true),
+            (true, 0xFE, 0x01, true),
+            (true, 0xFE, 0x81, false),
             (true, 0xFD, 0x81, false),
             (true, 0xFF, 0x81, false),
             (false, 0xFD, 0x81, false),
@@ -1374,7 +1493,7 @@ mod tests {
             assert_eq!(
                 result.has_clean_terminal_completion(),
                 clean,
-                "RPC {rpc}, token {kind:#x}"
+                "RPC {rpc}, token {kind:#x}, status {status:#x}"
             );
             assert_eq!(result.lone_top_level_affected_count(), None);
         }
