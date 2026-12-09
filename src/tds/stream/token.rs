@@ -1057,10 +1057,176 @@ mod tests {
         use crate::QueryStream;
         for (status, expected) in [(0x02, true), (0x100, true), (0x10, false)] {
             let mut conn = conn_over(&done_token(status, 0, 0));
-            let mut stream = QueryStream::new(TokenStream::new(&mut conn).try_unfold());
+            let framing_invalid = conn.observe_response_framing();
+            let mut stream = QueryStream::new(
+                TokenStream::new(&mut conn).try_unfold(),
+                framing_invalid,
+                crate::tds::stream::QueryRequest::SqlBatch,
+            );
             assert!(stream.columns().await.unwrap().is_none());
             assert!(stream.try_next().await.unwrap().is_none());
             assert_eq!(stream.has_done_error(), expected);
+        }
+    }
+
+    fn query_client(wire: Vec<u8>) -> crate::Client<MockStream> {
+        // The initial empty framed response gives the first send an idle wire.
+        let mut bytes = packet_bytes(&[]);
+        bytes.extend(wire);
+        crate::Client {
+            connection: Connection::test_over(MockStream::new(bytes), false),
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_bad_headers_and_isolates_the_next_response() {
+        for bad_packet in [
+            (PacketType::SQLBatch, PacketStatus::EndOfMessage),
+            (PacketType::TabularResult, PacketStatus::ResetConnection),
+        ] {
+            let done = done_token(0x10, 0, 7);
+            let split = if bad_packet.1 == PacketStatus::EndOfMessage {
+                done.len()
+            } else {
+                8
+            };
+            let mut wire = response_packet_bytes(bad_packet.1, &done[..split]);
+            wire[0] = bad_packet.0 as u8;
+            if split != done.len() {
+                wire.extend(packet_bytes(&done[split..]));
+            }
+            wire.extend(packet_bytes(&done_token(0x10, 0, 9)));
+            let mut client = query_client(wire);
+            {
+                let mut result = client.simple_query("first").await.unwrap();
+                assert!(result.try_next().await.unwrap().is_none());
+                assert!(!result.has_clean_terminal_completion());
+                assert_eq!(result.lone_top_level_affected_count(), None);
+            }
+            let mut result = client.simple_query("second").await.unwrap();
+            assert!(result.try_next().await.unwrap().is_none());
+            assert!(result.has_clean_idle_sql_batch_completion());
+            assert_eq!(result.lone_top_level_affected_count(), Some(9));
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_requires_tokens_to_stay_within_one_message() {
+        let done = done_token(0x10, 0, 7);
+        for (split, eom) in [(8, false), (8, true), (0, true)] {
+            let (prefix, suffix) = done.split_at(split);
+            let mut wire = if eom {
+                packet_bytes(prefix)
+            } else {
+                normal_packet_bytes(prefix)
+            };
+            wire.extend(packet_bytes(suffix));
+            let mut client = query_client(wire);
+            let mut result = client.simple_query("write").await.unwrap();
+            // Legacy decoding returns the same result even across EOM.
+            assert!(result.try_next().await.unwrap().is_none());
+            assert_eq!(result.has_clean_terminal_completion(), !eom);
+            assert_eq!(result.lone_top_level_affected_count(), (!eom).then_some(7));
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_keeps_rpc_proof_and_rejects_contradictory_idle_batch() {
+        for token_type in [0xFE, 0xFD] {
+            let mut done = done_token(0x10, 0, 7);
+            done[0] = token_type;
+            let return_status = [0x79, 0, 0, 0, 0];
+            for bound_query in [false, true] {
+                for invalid_header in [false, true] {
+                    let mut wire = packet_bytes(&[return_status.as_slice(), &done].concat());
+                    if invalid_header {
+                        wire[0] = PacketType::SQLBatch as u8;
+                    }
+                    let mut client = query_client(wire);
+                    let mut result = if bound_query {
+                        crate::Query::new("rpc").query(&mut client).await.unwrap()
+                    } else {
+                        client.query("rpc", &[]).await.unwrap()
+                    };
+                    assert!(!result.has_clean_terminal_completion());
+                    assert!(result.try_next().await.unwrap().is_none());
+                    assert_eq!(result.has_clean_terminal_completion(), !invalid_header);
+                    assert!(!result.has_clean_idle_sql_batch_completion());
+                    assert_eq!(result.lone_top_level_affected_count(), None);
+                }
+            }
+        }
+        let mut client = query_client(packet_bytes(&done_token(0x14, 0, 7)));
+        let mut result = client.simple_query("in transaction").await.unwrap();
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(result.has_clean_terminal_completion());
+        assert!(!result.has_clean_idle_sql_batch_completion());
+        assert_eq!(result.lone_top_level_affected_count(), Some(7));
+    }
+
+    const QUERY_METADATA: &[u8] = &[0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 0];
+
+    #[tokio::test]
+    async fn query_completion_wire_does_not_change_metadata_or_rows() {
+        let row = [0xD1, 42, 0, 0, 0];
+        let done = done_token(0x10, 0, 1);
+        let mut client = query_client(packet_bytes(&[QUERY_METADATA, &row, &done].concat()));
+        let mut result = client.simple_query("select").await.unwrap();
+        assert!(!result.has_clean_terminal_completion());
+        assert!(result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_metadata()
+            .is_some());
+        let row = result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_row()
+            .unwrap();
+        assert_eq!(row.get::<i32, _>(0), Some(42));
+        assert!(!result.has_clean_terminal_completion());
+        assert_eq!(result.lone_top_level_affected_count(), None);
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(result.has_clean_idle_sql_batch_completion());
+    }
+
+    #[tokio::test]
+    async fn query_completion_wire_rejects_truncation_and_server_error() {
+        let done = done_token(0x10, 0, 7);
+        let error = error_token(1205, "boom", "srv", "proc", 7);
+        let cases = [
+            (packet_bytes(&[QUERY_METADATA, &done[..8]].concat()), false),
+            (
+                normal_packet_bytes(&[QUERY_METADATA, &done].concat()),
+                false,
+            ),
+            (
+                packet_bytes(&[QUERY_METADATA, &done, &error].concat()),
+                true,
+            ),
+        ];
+        for (wire, server_error) in cases {
+            let mut client = query_client(wire);
+            let mut result = client.simple_query("read").await.unwrap();
+            assert!(result
+                .try_next()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_metadata()
+                .is_some());
+            assert_eq!(
+                matches!(result.try_next().await.unwrap_err(), Error::Server(_)),
+                server_error
+            );
+            assert!(result.try_next().await.unwrap().is_none());
+            assert!(!result.has_clean_terminal_completion());
+            assert!(!result.has_clean_idle_sql_batch_completion());
+            assert_eq!(result.lone_top_level_affected_count(), None);
         }
     }
 

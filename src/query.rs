@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use futures_util::io::{AsyncRead, AsyncWrite};
 
 use crate::{
-    tds::{codec::RpcProcId, stream::TokenStream},
+    tds::{codec::RpcProcId, stream::QueryRequest},
     Client, ColumnData, ExecuteResult, IntoSql, QueryStream,
 };
 
@@ -220,11 +220,7 @@ impl<'a> Query<'a> {
             .rpc_perform_query(RpcProcId::ExecuteSQL, rpc_params, self.params.into_iter())
             .await?;
 
-        let ts = TokenStream::new(&mut client.connection);
-        let mut result = QueryStream::new(ts.try_unfold());
-        result.forward_to_metadata().await?;
-
-        Ok(result)
+        QueryStream::from_connection(&mut client.connection, QueryRequest::Rpc).await
     }
 }
 

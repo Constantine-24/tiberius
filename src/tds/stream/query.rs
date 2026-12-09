@@ -1,13 +1,18 @@
-use crate::tds::stream::ReceivedToken;
+use crate::client::Connection;
+use crate::tds::stream::{ReceivedToken, TokenStream};
 use crate::{row::ColumnType, Column, Row};
 use futures_util::{
+    io::{AsyncRead, AsyncWrite},
     ready,
     stream::{BoxStream, Peekable, Stream, StreamExt, TryStreamExt},
 };
 use std::{
     fmt::Debug,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     task::{self, Poll},
 };
 
@@ -93,6 +98,27 @@ pub struct QueryStream<'a> {
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
     has_done_error: bool,
+    framing_invalid: Arc<AtomicBool>,
+    request: QueryRequest,
+    exhausted: bool,
+    completion: Completion,
+}
+
+pub(crate) enum QueryRequest {
+    SqlBatch,
+    Rpc,
+}
+
+#[derive(Default)]
+enum Completion {
+    #[default]
+    Awaiting,
+    More,
+    Terminal {
+        idle_sql_batch: bool,
+        affected_count: Option<u64>,
+    },
+    Invalid,
 }
 
 impl<'a> Debug for QueryStream<'a> {
@@ -107,12 +133,34 @@ impl<'a> Debug for QueryStream<'a> {
 }
 
 impl<'a> QueryStream<'a> {
-    pub(crate) fn new(token_stream: BoxStream<'a, crate::Result<ReceivedToken>>) -> Self {
+    pub(crate) async fn from_connection<S>(
+        connection: &'a mut Connection<S>,
+        request: QueryRequest,
+    ) -> crate::Result<Self>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send,
+    {
+        let framing_invalid = connection.observe_response_framing();
+        let tokens = TokenStream::new(connection).try_unfold();
+        let mut result = Self::new(tokens, framing_invalid, request);
+        result.forward_to_metadata().await?;
+        Ok(result)
+    }
+
+    pub(crate) fn new(
+        token_stream: BoxStream<'a, crate::Result<ReceivedToken>>,
+        framing_invalid: Arc<AtomicBool>,
+        request: QueryRequest,
+    ) -> Self {
         Self {
             token_stream: token_stream.peekable(),
             columns: None,
             result_set_index: None,
             has_done_error: false,
+            framing_invalid,
+            request,
+            exhausted: false,
+            completion: Completion::default(),
         }
     }
 
@@ -122,13 +170,74 @@ impl<'a> QueryStream<'a> {
         self.has_done_error
     }
 
-    fn observe_completion(&mut self, token: &ReceivedToken) {
-        if let ReceivedToken::Done(done)
-        | ReceivedToken::DoneProc(done)
-        | ReceivedToken::DoneInProc(done) = token
-        {
-            self.has_done_error |= done.reports_error();
+    /// Whether a stream polled to its end had well-framed, clean terminal
+    /// completion. A terminal DONE or DONEPROC is required.
+    pub fn has_clean_terminal_completion(&self) -> bool {
+        self.exhausted
+            && !self.framing_invalid.load(Ordering::Relaxed)
+            && matches!(self.completion, Completion::Terminal { .. })
+    }
+
+    /// Whether the drained SQL batch ended with a clean top-level DONE with
+    /// DONE_INXACT clear.
+    pub fn has_clean_idle_sql_batch_completion(&self) -> bool {
+        self.has_clean_terminal_completion()
+            && matches!(
+                self.completion,
+                Completion::Terminal {
+                    idle_sql_batch: true,
+                    ..
+                }
+            )
+    }
+
+    /// The count present on the sole clean top-level DONE of a drained SQL
+    /// batch. Use statement and result shape to determine what it counts.
+    pub fn lone_top_level_affected_count(&self) -> Option<u64> {
+        match self.completion {
+            Completion::Terminal { affected_count, .. } if self.has_clean_terminal_completion() => {
+                affected_count
+            }
+            _ => None,
         }
+    }
+
+    fn observe_completion(&mut self, token: &ReceivedToken) {
+        use ReceivedToken::{Done, DoneInProc, DoneProc, Error};
+
+        if matches!(self.completion, Completion::Terminal { .. }) || matches!(token, Error(_)) {
+            self.completion = Completion::Invalid;
+        }
+        let done = match token {
+            Done(done) | DoneInProc(done) | DoneProc(done) => done,
+            _ => return,
+        };
+        let reports_error = done.reports_error();
+        self.has_done_error |= reports_error;
+        if matches!(self.completion, Completion::Invalid) {
+            return;
+        }
+
+        self.completion = if reports_error || done.is_attention() || done.has_reserved_status() {
+            Completion::Invalid
+        } else if done.has_more() {
+            Completion::More
+        } else if done.is_successful_terminal() && !matches!(token, DoneInProc(_)) {
+            let top_level_batch =
+                matches!(self.request, QueryRequest::SqlBatch) && matches!(token, Done(_));
+            let affected_count =
+                if top_level_batch && matches!(self.completion, Completion::Awaiting) {
+                    done.counted_rows()
+                } else {
+                    None
+                };
+            Completion::Terminal {
+                idle_sql_batch: top_level_batch && !done.in_transaction(),
+                affected_count,
+            }
+        } else {
+            Completion::Invalid
+        };
     }
 
     async fn skip_token(&mut self) -> crate::Result<()> {
@@ -405,9 +514,17 @@ impl<'a> Stream for QueryStream<'a> {
 
         loop {
             let token = match ready!(this.token_stream.poll_next_unpin(cx)) {
-                Some(res) => res?,
-                None => return Poll::Ready(None),
+                Some(Ok(token)) => token,
+                Some(Err(error)) => {
+                    this.completion = Completion::Invalid;
+                    return Poll::Ready(Some(Err(error)));
+                }
+                None => {
+                    this.exhausted = true;
+                    return Poll::Ready(None);
+                }
             };
+            this.observe_completion(&token);
 
             return match token {
                 ReceivedToken::NewResultset(meta) => {
@@ -432,6 +549,7 @@ impl<'a> Stream for QueryStream<'a> {
                 }
                 ReceivedToken::Row(data) => {
                     let Some(columns) = this.columns.as_ref() else {
+                        this.completion = Completion::Invalid;
                         return Poll::Ready(Some(Err(crate::Error::Protocol(
                             "ROW token arrived before any column metadata".into(),
                         ))));
@@ -447,10 +565,7 @@ impl<'a> Stream for QueryStream<'a> {
 
                     Poll::Ready(Some(Ok(QueryItem::Row(row))))
                 }
-                _ => {
-                    this.observe_completion(&token);
-                    continue;
-                }
+                _ => continue,
             };
         }
     }
@@ -636,7 +751,153 @@ mod tests {
 
     fn query_stream(tokens: Vec<ReceivedToken>) -> QueryStream<'static> {
         let s = stream::iter(tokens.into_iter().map(Ok::<_, crate::Error>));
-        QueryStream::new(s.boxed())
+        scripted_query(s.boxed())
+    }
+
+    fn scripted_query(
+        tokens: BoxStream<'static, crate::Result<ReceivedToken>>,
+    ) -> QueryStream<'static> {
+        QueryStream::new(tokens, Arc::default(), QueryRequest::SqlBatch)
+    }
+
+    async fn done(status: u16, count: u64) -> crate::tds::codec::TokenDone {
+        use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
+        use bytes::{BufMut, BytesMut};
+
+        let mut bytes = BytesMut::new();
+        bytes.put_u16_le(status);
+        bytes.put_u16_le(0);
+        bytes.put_u64_le(count);
+        crate::tds::codec::TokenDone::decode(&mut bytes.into_sql_read_bytes())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn completion_observes_prefetched_and_polled_counts() {
+        use ReceivedToken::Done;
+
+        for (status, count, idle) in [
+            (0x10, Some(0), true),
+            (0x00, None, true),
+            (0x14, Some(0), false),
+        ] {
+            for prefetch in [false, true] {
+                // The row-count field contains zero in all these responses.
+                let mut stream = query_stream(vec![Done(done(status, 0).await)]);
+                assert!(!stream.has_clean_terminal_completion());
+                assert!(!stream.has_clean_idle_sql_batch_completion());
+                assert_eq!(stream.lone_top_level_affected_count(), None);
+                if prefetch {
+                    stream.forward_to_metadata().await.unwrap();
+                    assert!(!stream.has_clean_terminal_completion());
+                    assert_eq!(stream.lone_top_level_affected_count(), None);
+                }
+                assert!(stream.try_next().await.unwrap().is_none());
+                assert!(
+                    stream.has_clean_terminal_completion(),
+                    "status {status:#x}, prefetch {prefetch}"
+                );
+                assert_eq!(stream.has_clean_idle_sql_batch_completion(), idle);
+                assert_eq!(stream.lone_top_level_affected_count(), count);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_rejects_ambiguous_counts() {
+        use ReceivedToken::{Done, DoneInProc, DoneProc};
+
+        let cases = [
+            (
+                vec![Done(done(0x01, 0).await), Done(done(0x10, 7).await)],
+                true,
+                true,
+            ),
+            (
+                vec![DoneInProc(done(0x11, 6).await), Done(done(0x10, 7).await)],
+                true,
+                true,
+            ),
+            (vec![DoneProc(done(0x10, 7).await)], true, false),
+            (vec![DoneInProc(done(0x10, 7).await)], false, false),
+        ];
+        for (tokens, clean, idle) in cases {
+            let mut stream = query_stream(tokens);
+            assert!(stream.try_next().await.unwrap().is_none());
+            assert_eq!(stream.has_clean_terminal_completion(), clean);
+            assert_eq!(stream.has_clean_idle_sql_batch_completion(), idle);
+            assert_eq!(stream.lone_top_level_affected_count(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_cannot_recover_from_unclean_done_or_trailing_data() {
+        use ReceivedToken::{Done, ReturnStatus};
+
+        for status in [0x03, 0x101, 0x21, 0x09, 0x201] {
+            let mut stream =
+                query_stream(vec![Done(done(status, 0).await), Done(done(0x10, 7).await)]);
+            assert!(stream.try_next().await.unwrap().is_none());
+            assert_eq!(stream.has_done_error(), status == 0x03 || status == 0x101);
+            assert!(
+                !stream.has_clean_terminal_completion(),
+                "status {status:#x}"
+            );
+            assert_eq!(stream.lone_top_level_affected_count(), None);
+        }
+        for tokens in [
+            vec![],
+            vec![Done(done(0x11, 5).await)],
+            vec![Done(done(0x18, 5).await)],
+            vec![Done(done(0x90, 5).await)],
+            vec![Done(done(0x10, 5).await), ReturnStatus(0)],
+            vec![Done(done(0x10, 5).await), Done(done(0x10, 7).await)],
+            vec![
+                Done(done(0x10, 5).await),
+                token_meta("trailing"),
+                token_row(),
+            ],
+        ] {
+            let mut stream = query_stream(tokens);
+            while stream.try_next().await.unwrap().is_some() {}
+            assert!(!stream.has_clean_terminal_completion());
+            assert!(!stream.has_clean_idle_sql_batch_completion());
+            assert_eq!(stream.lone_top_level_affected_count(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_cannot_recover_from_an_error_token() {
+        let error = crate::tds::codec::TokenError {
+            code: 1205,
+            state: 1,
+            class: 13,
+            message: "deadlock".to_owned(),
+            server: String::new(),
+            procedure: String::new(),
+            line: 1,
+        };
+        let mut stream = query_stream(vec![
+            ReceivedToken::Error(error),
+            ReceivedToken::Done(done(0x10, 7).await),
+        ]);
+        assert!(stream.try_next().await.unwrap().is_none());
+        assert!(!stream.has_clean_terminal_completion());
+        assert!(!stream.has_done_error());
+    }
+
+    #[tokio::test]
+    async fn completion_cannot_recover_from_a_stream_error() {
+        let tokens = stream::iter([
+            Ok(ReceivedToken::Done(done(0x10, 7).await)),
+            Err(crate::Error::Protocol("scripted decode error".into())),
+        ]);
+        let mut stream = scripted_query(tokens.boxed());
+        assert!(stream.try_next().await.is_err());
+        assert!(stream.try_next().await.unwrap().is_none());
+        assert!(!stream.has_clean_terminal_completion());
+        assert_eq!(stream.lone_top_level_affected_count(), None);
     }
 
     #[tokio::test]

@@ -74,6 +74,8 @@ where
     /// An invalid server header in any packet of the current response.
     /// Ordinary reads record it so a later Attention cannot trust that response.
     invalid_response_header: bool,
+    /// A passive framing observation shared with the current QueryStream.
+    response_framing_invalid: Option<Arc<AtomicBool>>,
     /// Set for the duration of a multi-packet write. A message is only partly
     /// on the wire while this is `true`; if the writing future is dropped
     /// (a cancelled `query`/`execute`, a `select!` losing the race, a
@@ -184,6 +186,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             decoding_token: false,
             strict_token_read: false,
             invalid_response_header: false,
+            response_framing_invalid: None,
             poisoned: false,
             command_desync: Arc::new(AtomicBool::new(false)),
         };
@@ -372,6 +375,18 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(())
     }
 
+    pub(crate) fn observe_response_framing(&mut self) -> Arc<AtomicBool> {
+        let invalid = Arc::new(AtomicBool::new(false));
+        self.response_framing_invalid = Some(Arc::clone(&invalid));
+        invalid
+    }
+
+    fn invalidate_response_framing(&self) {
+        if let Some(invalid) = &self.response_framing_invalid {
+            invalid.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn finish_strict_token_read(&mut self) {
         self.strict_token_read = false;
     }
@@ -479,6 +494,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // An Attention interrupts the current request and keeps its read history.
         if header.r#type() != PacketType::AttentionSignal {
             self.invalid_response_header = false;
+            self.response_framing_invalid = None;
         }
 
         let packet = Packet::new(header, data);
@@ -976,6 +992,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     decoding_token: false,
                     strict_token_read: false,
                     invalid_response_header: false,
+                    response_framing_invalid: None,
                     poisoned: false,
                     command_desync,
                 })
@@ -1025,6 +1042,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             decoding_token: false,
             strict_token_read: false,
             invalid_response_header: false,
+            response_framing_invalid: None,
             poisoned,
             command_desync: Arc::new(AtomicBool::new(false)),
         }
@@ -1300,6 +1318,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for Connection<S> {
                         packet.header.status(),
                         PacketStatus::NormalMessage | PacketStatus::EndOfMessage
                     );
+                if this.invalid_response_header {
+                    this.invalidate_response_framing();
+                }
                 let packet = if this.strict_token_read {
                     this.require_valid_response_header().map(|()| packet)
                 } else {
@@ -1310,9 +1331,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for Connection<S> {
             Some(Err(error)) => {
                 // A codec protocol error may already have consumed bytes from a header.
                 this.invalid_response_header |= matches!(error, crate::Error::Protocol(_));
+                this.invalidate_response_framing();
                 Poll::Ready(Some(Err(error)))
             }
-            None => Poll::Ready(None),
+            None => {
+                this.invalidate_response_framing();
+                Poll::Ready(None)
+            }
         }
     }
 }
@@ -1327,13 +1352,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> futures_util::io::AsyncRead for C
         let size = buf.len();
 
         while this.buf.len() < size {
-            // A token can span packets, but a strict read must never complete
-            // a partial token with payload from the next message.
-            if this.strict_token_read && this.decoding_token && this.flushed {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "TDS token crosses the end of its message",
-                )));
+            // A token can span packets in its message. Ordinary reads may
+            // cross the message boundary, but that cannot prove completion.
+            if this.flushed {
+                this.invalidate_response_framing();
+                if this.strict_token_read && this.decoding_token {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TDS token crosses the end of its message",
+                    )));
+                }
             }
 
             match ready!(Pin::new(&mut *this).try_poll_next(cx)) {

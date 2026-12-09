@@ -7,6 +7,7 @@ use std::fmt;
 #[derive(Debug, Default)]
 pub struct TokenDone {
     status: BitFlags<DoneStatus>,
+    has_reserved_status: bool,
     cur_cmd: u16,
     done_rows: u64,
 }
@@ -35,7 +36,8 @@ impl TokenDone {
         // bits that a server (or a future SQL Server / Azure build) may set.
         // Truncate to the flags we model rather than erroring, matching how
         // COLMETADATA flags are handled.
-        let status = BitFlags::from_bits_truncate(src.read_u16_le().await?);
+        let raw_status = src.read_u16_le().await?;
+        let status = BitFlags::<DoneStatus>::from_bits_truncate(raw_status);
 
         let cur_cmd = src.read_u16_le().await?;
         let done_row_count_bytes = src.context().version().done_row_count_bytes();
@@ -55,6 +57,7 @@ impl TokenDone {
 
         Ok(TokenDone {
             status,
+            has_reserved_status: raw_status != status.bits(),
             cur_cmd,
             done_rows,
         })
@@ -86,14 +89,23 @@ impl TokenDone {
         (self.status & !allowed).is_empty()
     }
 
+    pub(crate) fn has_reserved_status(&self) -> bool {
+        self.has_reserved_status
+    }
+
+    pub(crate) fn in_transaction(&self) -> bool {
+        // DONE_INXACT on the wire, named Inexact in DoneStatus.
+        self.status.contains(DoneStatus::Inexact)
+    }
+
+    pub(crate) fn counted_rows(&self) -> Option<u64> {
+        self.status
+            .contains(DoneStatus::Count)
+            .then_some(self.done_rows)
+    }
+
     pub(crate) fn rows(&self) -> u64 {
-        // The row count is only meaningful when the DONE_COUNT status bit is
-        // set (MS-TDS §2.2.7.6); otherwise the field is not a valid count.
-        if self.status.contains(DoneStatus::Count) {
-            self.done_rows
-        } else {
-            0
-        }
+        self.counted_rows().unwrap_or_default()
     }
 }
 

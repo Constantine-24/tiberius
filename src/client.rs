@@ -21,7 +21,7 @@ use crate::{
     result::ExecuteResult,
     tds::{
         codec::{self, IteratorJoin},
-        stream::{QueryStream, TokenStream},
+        stream::{QueryRequest, QueryStream, TokenStream},
     },
     BulkLoadRequest, MetaDataColumn, SqlReadBytes, ToSql,
 };
@@ -228,11 +228,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         self.rpc_perform_query(RpcProcId::ExecuteSQL, rpc_params, params)
             .await?;
 
-        let ts = TokenStream::new(&mut self.connection);
-        let mut result = QueryStream::new(ts.try_unfold());
-        result.forward_to_metadata().await?;
-
-        Ok(result)
+        QueryStream::from_connection(&mut self.connection, QueryRequest::Rpc).await
     }
 
     /// Execute multiple queries, delimited with `;` and return multiple result
@@ -281,12 +277,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
     {
         self.send_simple_query(query).await?;
 
-        let ts = TokenStream::new(&mut self.connection);
-
-        let mut result = QueryStream::new(ts.try_unfold());
-        result.forward_to_metadata().await?;
-
-        Ok(result)
+        QueryStream::from_connection(&mut self.connection, QueryRequest::SqlBatch).await
     }
 
     async fn send_simple_query<'q>(&mut self, query: impl Into<Cow<'q, str>>) -> crate::Result<()> {
