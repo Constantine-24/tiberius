@@ -49,6 +49,15 @@ use tracing::{event, Level};
 use winauth::{windows::NtlmSspiBuilder, NextBytes};
 use zeroize::{Zeroize, Zeroizing};
 
+// Largest packet length including its header (MS-TDS §2.2.3.1.3).
+const MAX_TDS_PACKET_LENGTH: u16 = 32_767;
+
+#[derive(Default)]
+pub(crate) struct ResponseEvidence {
+    pub(crate) framing_invalid: AtomicBool,
+    pub(crate) idle_transaction_descriptor: AtomicBool,
+}
+
 /// A `Connection` is an abstraction between the [`Client`] and the server. It
 /// can be used as a `Stream` to fetch [`Packet`]s from and to `send` packets
 /// splitting them to the negotiated limit automatically.
@@ -74,8 +83,8 @@ where
     /// An invalid server header in any packet of the current response.
     /// Ordinary reads record it so a later Attention cannot trust that response.
     invalid_response_header: bool,
-    /// A passive framing observation shared with the current QueryStream.
-    response_framing_invalid: Option<Arc<AtomicBool>>,
+    /// Passive observations shared with the current QueryStream.
+    response_evidence: Option<Arc<ResponseEvidence>>,
     /// Set for the duration of a multi-packet write. A message is only partly
     /// on the wire while this is `true`; if the writing future is dropped
     /// (a cancelled `query`/`execute`, a `select!` losing the race, a
@@ -186,7 +195,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             decoding_token: false,
             strict_token_read: false,
             invalid_response_header: false,
-            response_framing_invalid: None,
+            response_evidence: None,
             poisoned: false,
             command_desync: Arc::new(AtomicBool::new(false)),
         };
@@ -375,15 +384,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         Ok(())
     }
 
-    pub(crate) fn observe_response_framing(&mut self) -> Arc<AtomicBool> {
-        let invalid = Arc::new(AtomicBool::new(false));
-        self.response_framing_invalid = Some(Arc::clone(&invalid));
-        invalid
+    pub(crate) fn observe_response(&mut self) -> Arc<ResponseEvidence> {
+        let evidence = Arc::new(ResponseEvidence::default());
+        self.response_evidence = Some(Arc::clone(&evidence));
+        evidence
+    }
+
+    pub(crate) fn observe_response_end(&self) {
+        if let Some(evidence) = &self.response_evidence {
+            evidence.idle_transaction_descriptor.store(
+                self.context.transaction_descriptor() == [0; 8],
+                Ordering::Relaxed,
+            );
+        }
     }
 
     fn invalidate_response_framing(&self) {
-        if let Some(invalid) = &self.response_framing_invalid {
-            invalid.store(true, Ordering::Relaxed);
+        if let Some(evidence) = &self.response_evidence {
+            evidence.framing_invalid.store(true, Ordering::Relaxed);
         }
     }
 
@@ -494,7 +512,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         // An Attention interrupts the current request and keeps its read history.
         if header.r#type() != PacketType::AttentionSignal {
             self.invalid_response_header = false;
-            self.response_framing_invalid = None;
+            self.response_evidence = None;
         }
 
         let packet = Packet::new(header, data);
@@ -992,7 +1010,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
                     decoding_token: false,
                     strict_token_read: false,
                     invalid_response_header: false,
-                    response_framing_invalid: None,
+                    response_evidence: None,
                     poisoned: false,
                     command_desync,
                 })
@@ -1042,7 +1060,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
             decoding_token: false,
             strict_token_read: false,
             invalid_response_header: false,
-            response_framing_invalid: None,
+            response_evidence: None,
             poisoned,
             command_desync: Arc::new(AtomicBool::new(false)),
         }
@@ -1318,7 +1336,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Stream for Connection<S> {
                         packet.header.status(),
                         PacketStatus::NormalMessage | PacketStatus::EndOfMessage
                     );
-                if this.invalid_response_header {
+                if this.invalid_response_header || packet.header.length() > MAX_TDS_PACKET_LENGTH {
                     this.invalidate_response_framing();
                 }
                 let packet = if this.strict_token_read {

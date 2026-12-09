@@ -8,6 +8,7 @@ use std::fmt;
 pub struct TokenDone {
     status: BitFlags<DoneStatus>,
     has_reserved_status: bool,
+    negative_legacy_count: bool,
     cur_cmd: u16,
     done_rows: u64,
 }
@@ -58,6 +59,9 @@ impl TokenDone {
         Ok(TokenDone {
             status,
             has_reserved_status: raw_status != status.bits(),
+            // Pre-TDS 7.2 sends a signed LONG. Keep the legacy unsigned
+            // value for rows(), but withhold negative counts as evidence.
+            negative_legacy_count: done_row_count_bytes == 4 && done_rows > i32::MAX as u64,
             cur_cmd,
             done_rows,
         })
@@ -76,6 +80,10 @@ impl TokenDone {
 
     pub(crate) fn has_more(&self) -> bool {
         self.status.contains(DoneStatus::More)
+    }
+
+    pub(crate) fn is_rpc_in_batch(&self) -> bool {
+        self.status.contains(DoneStatus::RpcInBatch)
     }
 
     pub(crate) fn reports_error(&self) -> bool {
@@ -99,13 +107,18 @@ impl TokenDone {
     }
 
     pub(crate) fn counted_rows(&self) -> Option<u64> {
+        self.raw_counted_rows()
+            .filter(|_| !self.negative_legacy_count)
+    }
+
+    fn raw_counted_rows(&self) -> Option<u64> {
         self.status
             .contains(DoneStatus::Count)
             .then_some(self.done_rows)
     }
 
     pub(crate) fn rows(&self) -> u64 {
-        self.counted_rows().unwrap_or_default()
+        self.raw_counted_rows().unwrap_or_default()
     }
 }
 
@@ -194,6 +207,30 @@ mod tests {
 
         let done = TokenDone::decode(&mut reader).await.unwrap();
         assert_eq!(done.rows(), 7);
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_legacy_negative_counts_remain_visible_to_rows_only() {
+        use crate::tds::codec::login::FeatureLevel;
+
+        for (wire_count, count) in [
+            (0, Some(0)),
+            (i32::MAX, Some(i32::MAX as u64)),
+            (i32::MIN, None),
+            (-1, None),
+        ] {
+            let mut buf = BytesMut::new();
+            buf.put_u16_le(DoneStatus::Count as u16);
+            buf.put_u16_le(0);
+            buf.put_i32_le(wire_count);
+            let mut reader = buf.into_sql_read_bytes();
+            reader
+                .context_mut()
+                .set_version(FeatureLevel::SqlServer2000);
+            let done = TokenDone::decode(&mut reader).await.unwrap();
+            assert_eq!(done.rows(), u64::from(wire_count as u32));
+            assert_eq!(done.counted_rows(), count, "legacy count {wire_count}");
+        }
     }
 
     #[tokio::test]

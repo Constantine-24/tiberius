@@ -1,4 +1,5 @@
-use crate::client::Connection;
+use crate::client::{Connection, ResponseEvidence};
+use crate::tds::codec::TokenEnvChange;
 use crate::tds::stream::{ReceivedToken, TokenStream};
 use crate::{row::ColumnType, Column, Row};
 use futures_util::{
@@ -9,10 +10,7 @@ use futures_util::{
 use std::{
     fmt::Debug,
     pin::Pin,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::{atomic::Ordering, Arc},
     task::{self, Poll},
 };
 
@@ -98,7 +96,7 @@ pub struct QueryStream<'a> {
     columns: Option<Arc<Vec<Column>>>,
     result_set_index: Option<usize>,
     has_done_error: bool,
-    framing_invalid: Arc<AtomicBool>,
+    response_evidence: Arc<ResponseEvidence>,
     request: QueryRequest,
     exhausted: bool,
     has_open_row_metadata: bool,
@@ -114,7 +112,7 @@ pub(crate) enum QueryRequest {
 enum Completion {
     #[default]
     Awaiting,
-    More,
+    Unattributable,
     Terminal {
         idle_sql_batch: bool,
         affected_count: Option<u64>,
@@ -141,16 +139,16 @@ impl<'a> QueryStream<'a> {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send,
     {
-        let framing_invalid = connection.observe_response_framing();
+        let response_evidence = connection.observe_response();
         let tokens = TokenStream::new(connection).try_unfold();
-        let mut result = Self::new(tokens, framing_invalid, request);
+        let mut result = Self::new(tokens, response_evidence, request);
         result.forward_to_metadata().await?;
         Ok(result)
     }
 
     pub(crate) fn new(
         token_stream: BoxStream<'a, crate::Result<ReceivedToken>>,
-        framing_invalid: Arc<AtomicBool>,
+        response_evidence: Arc<ResponseEvidence>,
         request: QueryRequest,
     ) -> Self {
         Self {
@@ -158,7 +156,7 @@ impl<'a> QueryStream<'a> {
             columns: None,
             result_set_index: None,
             has_done_error: false,
-            framing_invalid,
+            response_evidence,
             request,
             exhausted: false,
             has_open_row_metadata: false,
@@ -177,14 +175,22 @@ impl<'a> QueryStream<'a> {
     /// current result metadata, and result data must be visible as [`QueryItem`]s.
     pub fn has_clean_terminal_completion(&self) -> bool {
         self.exhausted
-            && !self.framing_invalid.load(Ordering::Relaxed)
+            && !self
+                .response_evidence
+                .framing_invalid
+                .load(Ordering::Relaxed)
             && matches!(self.completion, Completion::Terminal { .. })
     }
 
     /// Whether the drained SQL batch ended with a clean top-level DONE with
-    /// DONE_INXACT clear.
+    /// `DONE_INXACT` clear and the connection's final tracked transaction
+    /// descriptor was zero. SQL Server does not set `DONE_INXACT`.
     pub fn has_clean_idle_sql_batch_completion(&self) -> bool {
         self.has_clean_terminal_completion()
+            && self
+                .response_evidence
+                .idle_transaction_descriptor
+                .load(Ordering::Relaxed)
             && matches!(
                 self.completion,
                 Completion::Terminal {
@@ -194,8 +200,10 @@ impl<'a> QueryStream<'a> {
             )
     }
 
-    /// The count present on the sole clean top-level DONE of a drained SQL
-    /// batch. Use statement and result shape to determine what it counts.
+    /// The row count of a drained SQL batch whose only completion token was a
+    /// clean top-level DONE with `DONE_COUNT` set. Procedure return tokens make
+    /// the count ambiguous. Use statement and result shape to determine what
+    /// the count represents.
     pub fn lone_top_level_affected_count(&self) -> Option<u64> {
         match self.completion {
             Completion::Terminal { affected_count, .. } if self.has_clean_terminal_completion() => {
@@ -206,16 +214,25 @@ impl<'a> QueryStream<'a> {
     }
 
     fn observe_completion(&mut self, token: &ReceivedToken) {
-        use ReceivedToken::{
-            AltRow, Done, DoneInProc, DoneProc, Error, NewAltResultset, NewResultset, Row,
-        };
+        use ReceivedToken::*;
 
         if matches!(self.completion, Completion::Terminal { .. }) {
             self.completion = Completion::Invalid;
         }
         let done = match token {
             NewResultset(meta) => {
+                // A top-level SQL batch needs a completion before the next
+                // result. RPCs can omit DONEINPROC with SET NOCOUNT ON.
+                if self.has_open_row_metadata && matches!(self.request, QueryRequest::SqlBatch) {
+                    self.completion = Completion::Invalid;
+                }
                 self.has_open_row_metadata = !meta.columns.is_empty();
+                return;
+            }
+            ReturnStatus(_) | ReturnValue(_) => {
+                if matches!(self.completion, Completion::Awaiting) {
+                    self.completion = Completion::Unattributable;
+                }
                 return;
             }
             Row(_) if !self.has_open_row_metadata => {
@@ -224,8 +241,19 @@ impl<'a> QueryStream<'a> {
                 self.completion = Completion::Invalid;
                 return;
             }
-            NewAltResultset(_) | AltRow(_) | Error(_) => {
-                // Alternate results are decoded but never exposed as QueryItems.
+            // Hidden alternate results, errors and login tokens invalidate proof.
+            NewAltResultset(_)
+            | AltRow(_)
+            | Error(_)
+            | LoginAck(_)
+            | Sspi(_)
+            | FeatureExtAck(_)
+            | FedAuthInfo(_)
+            | EnvChange(
+                TokenEnvChange::PacketSize { .. }
+                | TokenEnvChange::Routing { .. }
+                | TokenEnvChange::ChangeMirror(_),
+            ) => {
                 self.completion = Completion::Invalid;
                 return;
             }
@@ -239,10 +267,16 @@ impl<'a> QueryStream<'a> {
             return;
         }
 
-        self.completion = if reports_error || done.is_attention() || done.has_reserved_status() {
+        let misplaced_rpc_in_batch = done.is_rpc_in_batch()
+            && !(matches!(self.request, QueryRequest::Rpc) && matches!(token, DoneProc(_)));
+        self.completion = if reports_error
+            || done.is_attention()
+            || done.has_reserved_status()
+            || misplaced_rpc_in_batch
+        {
             Completion::Invalid
         } else if done.has_more() {
-            Completion::More
+            Completion::Unattributable
         } else if done.is_successful_terminal() && !matches!(token, DoneInProc(_)) {
             let top_level_batch =
                 matches!(self.request, QueryRequest::SqlBatch) && matches!(token, Done(_));
@@ -778,7 +812,11 @@ mod tests {
     fn scripted_query(
         tokens: BoxStream<'static, crate::Result<ReceivedToken>>,
     ) -> QueryStream<'static> {
-        QueryStream::new(tokens, Arc::default(), QueryRequest::SqlBatch)
+        let evidence = Arc::new(ResponseEvidence::default());
+        evidence
+            .idle_transaction_descriptor
+            .store(true, Ordering::Relaxed);
+        QueryStream::new(tokens, evidence, QueryRequest::SqlBatch)
     }
 
     async fn done(status: u16, count: u64) -> crate::tds::codec::TokenDone {

@@ -542,7 +542,10 @@ where
 
         let stream = futures_util::stream::try_unfold(self, move |mut this| async move {
             let ty_byte = match mode {
-                ReadMode::Response if this.conn.is_eof() => None,
+                ReadMode::Response if this.conn.is_eof() => {
+                    this.conn.observe_response_end();
+                    None
+                }
                 ReadMode::Response => Some(this.conn.read_u8().await?),
                 _ => {
                     this.conn
@@ -1057,10 +1060,10 @@ mod tests {
         use crate::QueryStream;
         for (status, expected) in [(0x02, true), (0x100, true), (0x10, false)] {
             let mut conn = conn_over(&done_token(status, 0, 0));
-            let framing_invalid = conn.observe_response_framing();
+            let evidence = conn.observe_response();
             let mut stream = QueryStream::new(
                 TokenStream::new(&mut conn).try_unfold(),
-                framing_invalid,
+                evidence,
                 crate::tds::stream::QueryRequest::SqlBatch,
             );
             assert!(stream.columns().await.unwrap().is_none());
@@ -1157,7 +1160,7 @@ mod tests {
             }
         }
         let mut client = query_client(packet_bytes(&done_token(0x14, 0, 7)));
-        let mut result = client.simple_query("in transaction").await.unwrap();
+        let mut result = client.simple_query("synthetic DONE_INXACT").await.unwrap();
         assert!(result.try_next().await.unwrap().is_none());
         assert!(result.has_clean_terminal_completion());
         assert!(!result.has_clean_idle_sql_batch_completion());
@@ -1165,6 +1168,298 @@ mod tests {
     }
 
     const QUERY_METADATA: &[u8] = &[0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 0];
+
+    async fn assert_int_result(result: &mut crate::QueryStream<'_>, index: usize, value: i32) {
+        let metadata = result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_metadata()
+            .unwrap();
+        assert_eq!(metadata.result_index(), index);
+        assert_eq!(metadata.columns().len(), 1);
+        let row = result
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_row()
+            .unwrap();
+        assert_eq!(row.result_index(), index);
+        assert_eq!(row.get::<i32, _>(0), Some(value));
+    }
+
+    const RETURN_STATUS: &[u8] = &[0x79, 0, 0, 0, 0];
+    const RETURN_VALUE: &[u8] = &[0xAC, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x38, 42, 0, 0, 0];
+
+    #[tokio::test]
+    async fn query_completion_panel_does_not_attribute_procedure_return_tokens() {
+        let row = [0xD1, 42, 0, 0, 0];
+        let done = done_token(0x10, 0, 7);
+        for returned in [RETURN_STATUS, RETURN_VALUE] {
+            for show_result in [false, true] {
+                let items = if show_result {
+                    [QUERY_METADATA, &row].concat()
+                } else {
+                    Vec::new()
+                };
+                let mut client =
+                    query_client(packet_bytes(&[items.as_slice(), returned, &done].concat()));
+                let mut result = client.simple_query("counted completion").await.unwrap();
+                if show_result {
+                    assert_int_result(&mut result, 0, 42).await;
+                }
+                assert!(result.try_next().await.unwrap().is_none());
+                assert!(result.has_clean_terminal_completion());
+                assert_eq!(
+                    result.lone_top_level_affected_count(),
+                    None,
+                    "token {:#x}, with rows {show_result}",
+                    returned[0]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_preserves_procedure_completion() {
+        let row = [0xD1, 42, 0, 0, 0];
+        let mut in_proc = done_token(0x01, 0, 0);
+        in_proc[0] = 0xFF;
+        let mut procedure = done_token(0x01, 0, 0);
+        procedure[0] = 0xFE;
+        let done = done_token(0, 0, 0);
+        let wire = packet_bytes(
+            &[
+                QUERY_METADATA,
+                &row,
+                &in_proc,
+                RETURN_STATUS,
+                &procedure,
+                &done,
+            ]
+            .concat(),
+        );
+        let mut client = query_client(wire);
+        let mut result = client.simple_query("EXEC dbo.example").await.unwrap();
+        assert_int_result(&mut result, 0, 42).await;
+        assert!(result.try_next().await.unwrap().is_none());
+        assert!(result.has_clean_terminal_completion());
+        assert_eq!(result.lone_top_level_affected_count(), None);
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_rejects_login_tokens_without_decode_errors() {
+        let login_ack = [0xAD, 10, 0, 1, 0x74, 0, 0, 4, 0, 0, 0, 0, 0];
+        let feature_ack = [0xAE, 0xFF];
+        let sspi = [0xED, 1, 0, 1];
+        let fed_auth = [0xEE, 4, 0, 0, 0, 0, 0, 0, 0];
+        let packet_size = envchange_packet_size("4096", "4096");
+        let mirror = [0xE3, 4, 0, 13, 1, b'p', 0];
+        let routing = envchange_routing(1433, "alt.example.com");
+        let counted = done_token(0x10, 0, 7);
+        for token in [
+            login_ack.as_slice(),
+            &feature_ack,
+            &sspi,
+            &fed_auth,
+            &packet_size,
+            &mirror,
+            &routing,
+        ] {
+            let mut client = query_client(packet_bytes(&[token, &counted].concat()));
+            let mut result = client.simple_query("counted completion").await.unwrap();
+            assert!(result.try_next().await.unwrap().is_none());
+            assert!(
+                !result.has_clean_terminal_completion(),
+                "token {:#x}",
+                token[0]
+            );
+            assert!(!result.has_clean_idle_sql_batch_completion());
+            assert_eq!(result.lone_top_level_affected_count(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_requires_a_boundary_between_sql_batch_results() {
+        let first = [0xD1, 42, 0, 0, 0];
+        let second = [0xD1, 43, 0, 0, 0];
+        let more = done_token(0x11, 0, 1);
+        let done = done_token(0x10, 0, 1);
+        for (request, boundary, clean) in [
+            ("batch", more.as_slice(), true),
+            ("rpc", &[][..], true),
+            ("batch", &[][..], false),
+        ] {
+            let wire = if request == "rpc" {
+                let mut procedure = done_token(0, 0, 0);
+                procedure[0] = 0xFE;
+                packet_bytes(
+                    &[
+                        QUERY_METADATA,
+                        &first,
+                        QUERY_METADATA,
+                        &second,
+                        RETURN_STATUS,
+                        &procedure,
+                    ]
+                    .concat(),
+                )
+            } else {
+                packet_bytes(
+                    &[
+                        QUERY_METADATA,
+                        &first,
+                        boundary,
+                        QUERY_METADATA,
+                        &second,
+                        &done,
+                    ]
+                    .concat(),
+                )
+            };
+            let mut client = query_client(wire);
+            let mut result = if request == "rpc" {
+                client
+                    .query("SET NOCOUNT ON; SELECT 42; SELECT 43", &[])
+                    .await
+                    .unwrap()
+            } else {
+                client.simple_query("SELECT 42; SELECT 43").await.unwrap()
+            };
+            assert_int_result(&mut result, 0, 42).await;
+            assert_int_result(&mut result, 1, 43).await;
+            assert!(result.try_next().await.unwrap().is_none());
+            assert_eq!(
+                result.has_clean_terminal_completion(),
+                clean,
+                "{request} with boundary: {}",
+                !boundary.is_empty()
+            );
+            assert_eq!(
+                result.has_clean_idle_sql_batch_completion(),
+                request == "batch" && clean
+            );
+            assert_eq!(result.lone_top_level_affected_count(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_checks_rpc_in_batch_before_more() {
+        let row = [0xD1, 42, 0, 0, 0];
+        for (rpc, kind, status, clean) in [
+            (true, 0xFE, 0x81, true),
+            (true, 0xFD, 0x81, false),
+            (true, 0xFF, 0x81, false),
+            (false, 0xFD, 0x81, false),
+            (false, 0xFE, 0x81, false),
+        ] {
+            let mut first = done_token(status, 0, 0);
+            first[0] = kind;
+            let mut final_done = done_token(0x10, 0, 1);
+            if rpc {
+                final_done[0] = 0xFE;
+            }
+            let mut client = query_client(packet_bytes(
+                &[first.as_slice(), QUERY_METADATA, &row, &final_done].concat(),
+            ));
+            let mut result = if rpc {
+                client.query("rpc", &[]).await.unwrap()
+            } else {
+                client.simple_query("batch").await.unwrap()
+            };
+            assert_int_result(&mut result, 0, 42).await;
+            assert!(result.try_next().await.unwrap().is_none());
+            assert_eq!(
+                result.has_clean_terminal_completion(),
+                clean,
+                "RPC {rpc}, token {kind:#x}"
+            );
+            assert_eq!(result.lone_top_level_affected_count(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_idle_proof_reads_the_final_descriptor() {
+        // BEGIN and COMMIT transaction ENVCHANGE for the same nonzero descriptor.
+        let begin = [0xE3, 11, 0, 8, 8, 3, 2, 1, 0, 0, 0, 0, 0, 0];
+        let commit = [0xE3, 11, 0, 9, 0, 8, 3, 2, 1, 0, 0, 0, 0, 0];
+        let done = done_token(0, 0, 0);
+        let counted = done_token(0x10, 0, 7);
+        let mut wire = packet_bytes(&[begin.as_slice(), &done].concat());
+        wire.extend(packet_bytes(&counted));
+        wire.extend(packet_bytes(&done));
+        wire.extend(packet_bytes(&[commit.as_slice(), &done].concat()));
+        let mut client = query_client(wire);
+        let mut observations = Vec::new();
+        for sql in [
+            "BEGIN TRANSACTION",
+            "UPDATE t SET x = 1",
+            "COMMIT TRANSACTION",
+            "COMMIT TRANSACTION",
+        ] {
+            let mut result = client.simple_query(sql).await.unwrap();
+            assert!(!result.has_clean_idle_sql_batch_completion());
+            assert!(result.try_next().await.unwrap().is_none());
+            assert!(result.has_clean_terminal_completion());
+            observations.push((
+                result.has_clean_idle_sql_batch_completion(),
+                result.lone_top_level_affected_count(),
+            ));
+        }
+        assert_eq!(
+            observations,
+            [(false, None), (false, Some(7)), (false, None), (true, None)]
+        );
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_preserves_rows_before_flag_only_terminal_errors() {
+        let row = [0xD1, 42, 0, 0, 0];
+        for status in [0x12, 0x110] {
+            let done = done_token(status, 0, 1);
+            let mut client = query_client(packet_bytes(&[QUERY_METADATA, &row, &done].concat()));
+            let mut result = client
+                .simple_query("visible result then failed completion")
+                .await
+                .unwrap();
+            assert_int_result(&mut result, 0, 42).await;
+            assert!(result.try_next().await.unwrap().is_none());
+            assert!(result.has_done_error());
+            assert!(
+                !result.has_clean_terminal_completion(),
+                "status {status:#x}"
+            );
+            assert!(!result.has_clean_idle_sql_batch_completion());
+            assert_eq!(result.lone_top_level_affected_count(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn query_completion_panel_passively_rejects_overlong_packets() {
+        let done = done_token(0x10, 0, 7);
+        let mut extra_info = error_token(0, "", "", "", 0);
+        extra_info[0] = 0xAB;
+        for (message_length, extra, packet_length, clean) in [
+            (16_356, extra_info.as_slice(), 32_767, true),
+            (16_365, &[][..], 32_768, false),
+        ] {
+            let mut info = error_token(0, &"x".repeat(message_length), "", "", 0);
+            info[0] = 0xAB;
+            let wire = packet_bytes(&[info.as_slice(), extra, &done].concat());
+            assert_eq!(wire.len(), packet_length);
+            let mut client = query_client(wire);
+            client.connection.context_mut().set_packet_size(32_767);
+            let mut result = client
+                .simple_query("counted completion with notice")
+                .await
+                .unwrap();
+            assert!(result.try_next().await.unwrap().is_none());
+            assert_eq!(result.has_clean_terminal_completion(), clean);
+            assert_eq!(result.lone_top_level_affected_count(), clean.then_some(7));
+        }
+    }
 
     #[tokio::test]
     async fn query_completion_wire_does_not_change_metadata_or_rows() {
